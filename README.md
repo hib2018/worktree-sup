@@ -58,6 +58,10 @@ When conflicts occur, wsup sends the base, both sides, and current conflicted fi
 
 The initial implementation supports automatic resolution of regular UTF-8 text files. Binary files, symlinks, submodules, conflicts involving deletions, mode changes, and other unsupported cases stop safely. Conflict context and patches are each limited to 2 MiB. Take care when sending files containing secrets.
 
+If `git apply --check` finds that a proposed patch does not apply, wsup asks fx to repair it, with at most three generation/validation attempts including the first. Each retry sends only the immediately preceding failed patch and Git validation error, alongside the original base, both sides, and current contents; the complete JSON context must still fit within 2 MiB. Diagnostics are treated as untrusted data, not instructions. Every candidate passes the same path, metadata, and safety checks, and the final patch still requires fresh approval. Engine failures, cancellation, and changes to HEAD, the index, or files stop retries.
+
+After three failed attempts, the conflict is retained and wsup reports the attempt count, final validation error, and failed patch. Use `wsup status` to inspect the operation and `wsup resume` to generate a new proposal requiring new approval. Inspect the target worktree manually; to abandon the merge, run `git merge --abort` in that worktree.
+
 You can explicitly configure a repository-wide test command. It is executed as an argument array, without implicit shell interpretation.
 
 ```sh

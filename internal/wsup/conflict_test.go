@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type conflictFakeEngine struct {
@@ -73,6 +75,13 @@ func conflictFixture(t *testing.T) (*App, *State, *conflictFakeEngine, *bytes.Bu
 
 func TestConflictResolveAndFinish(t *testing.T) {
 	a, s, e, out := conflictFixture(t)
+	original := e.resolve
+	e.resolve = func(prompt string) (Resolution, error) {
+		if got := out.String(); got != "⠹ Agent is resolving merge conflicts...\n" {
+			t.Fatalf("progress before engine call: %q", got)
+		}
+		return original(prompt)
+	}
 	if err := a.resolve(context.Background(), s); err != nil {
 		t.Fatal(err)
 	}
@@ -85,11 +94,108 @@ func TestConflictResolveAndFinish(t *testing.T) {
 	if got := testGit(t, a.Repo.Root, "rev-list", "--parents", "-n", "1", "HEAD"); len(strings.Fields(got)) != 3 {
 		t.Fatalf("not a merge commit: %s", got)
 	}
-	if !strings.Contains(out.String(), "Actual diff:") || !strings.Contains(out.String(), "resolve intent") {
+	if !strings.Contains(out.String(), "Actual diff:") || !strings.Contains(out.String(), "resolve intent") || !strings.Contains(out.String(), "Apply this patch?") {
 		t.Fatal(out.String())
+	}
+	if strings.Count(out.String(), "Agent is resolving merge conflicts...") != 1 || strings.Contains(out.String(), "\r") {
+		t.Fatalf("non-terminal progress: %q", out.String())
 	}
 	if _, err := os.Stat(filepath.Join(a.Repo.Common, "wsup", "operation.json")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestConflictProgressPreconditions(t *testing.T) {
+	for _, kind := range []string{"no-engine", "invalid-head", "invalid-content"} {
+		t.Run(kind, func(t *testing.T) {
+			a, s, e, out := conflictFixture(t)
+			switch kind {
+			case "no-engine":
+				a.Engine = nil
+			case "invalid-head":
+				s.SourceHEAD = s.TargetHEAD
+			case "invalid-content":
+				writeTestFile(t, filepath.Join(a.Repo.Root, "tracked"), "bad\x00text")
+			}
+			if err := a.resolve(context.Background(), s); err == nil {
+				t.Fatal("expected validation error")
+			}
+			if e.calls != 0 || out.Len() != 0 {
+				t.Fatalf("calls=%d output=%q", e.calls, out.String())
+			}
+		})
+	}
+}
+
+func TestConflictProgressEngineFailure(t *testing.T) {
+	for _, failure := range []error{errors.New("engine failed"), context.Canceled} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			a, s, e, out := conflictFixture(t)
+			e.resolve = func(string) (Resolution, error) {
+				if got := out.String(); got != "⠹ Agent is resolving merge conflicts...\n" {
+					t.Fatalf("progress before engine failure: %q", got)
+				}
+				return Resolution{}, failure
+			}
+			if err := a.resolve(context.Background(), s); !errors.Is(err, failure) {
+				t.Fatalf("got %v, want %v", err, failure)
+			}
+			if strings.Count(out.String(), "Agent is resolving merge conflicts...") != 1 || strings.Contains(out.String(), "\r") {
+				t.Fatalf("non-terminal progress: %q", out.String())
+			}
+		})
+	}
+}
+
+type conflictProgressWriter struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+	writes chan string
+}
+
+func (w *conflictProgressWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	n, err := w.buffer.Write(p)
+	w.writes <- string(p)
+	return n, err
+}
+
+func TestConflictProgressSpinner(t *testing.T) {
+	out := &conflictProgressWriter{writes: make(chan string, 100)}
+	stop, err := startConflictProgress(out, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopped := false
+	defer func() {
+		if !stopped {
+			stop()
+		}
+	}()
+	for _, want := range []string{"⠹ Agent is resolving merge conflicts...", "\r⠸ Agent is resolving merge conflicts..."} {
+		select {
+		case got := <-out.writes:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("spinner did not update")
+		}
+	}
+	stop()
+	stopped = true
+	out.mu.Lock()
+	before := out.buffer.String()
+	out.mu.Unlock()
+	if !strings.HasSuffix(before, "\r\x1b[2K") {
+		t.Fatalf("spinner line not cleared: %q", before)
+	}
+	time.Sleep(160 * time.Millisecond)
+	out.mu.Lock()
+	defer out.mu.Unlock()
+	if out.buffer.String() != before {
+		t.Fatal("spinner wrote after stop returned")
 	}
 }
 
